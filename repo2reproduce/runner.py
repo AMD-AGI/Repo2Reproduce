@@ -51,6 +51,44 @@ RESULT_COMPARISON_SKILL = "paper-result-comparison"
 ROCM_PORTING_SKILL = "rocm-kernel-porting"
 MATCH_TOLERANCE_PERCENT = 5
 MIN_SESSION_BUDGET_USD = 0.01
+MAX_SDK_MESSAGE_BYTES = 16 * 1024 * 1024
+
+
+def normalize_gpu_spec(value: object | None = None) -> str:
+    """Return a canonical comma-separated physical GPU specification."""
+
+    if value is None:
+        return "0"
+    text = str(value).strip()
+    if not text:
+        raise argparse.ArgumentTypeError(
+            "GPU specification must contain one or more non-negative integer IDs"
+        )
+
+    gpu_ids: list[int] = []
+    seen: set[int] = set()
+    for raw_id in text.split(","):
+        token = raw_id.strip()
+        if not token or not token.isascii() or not token.isdecimal():
+            raise argparse.ArgumentTypeError(
+                "GPU specification must be comma-separated non-negative integer IDs"
+            )
+        gpu_id = int(token)
+        if gpu_id in seen:
+            raise argparse.ArgumentTypeError(
+                f"GPU specification contains duplicate ID {gpu_id}"
+            )
+        seen.add(gpu_id)
+        gpu_ids.append(gpu_id)
+    return ",".join(str(gpu_id) for gpu_id in gpu_ids)
+
+
+def gpu_assignment(value: object | None = None) -> tuple[str, list[int], list[int]]:
+    """Return canonical physical IDs and their dense container-visible mapping."""
+
+    specification = normalize_gpu_spec(value)
+    physical_ids = [int(token) for token in specification.split(",")]
+    return specification, physical_ids, list(range(len(physical_ids)))
 
 
 def load_project_environment() -> None:
@@ -255,6 +293,7 @@ def initialize_run(
 ) -> None:
     """Create the isolated run directory and metadata."""
 
+    assigned_gpu, physical_gpus, container_gpus = gpu_assignment(assigned_gpu)
     if run_dir.exists() and any(run_dir.iterdir()):
         raise FileExistsError(f"run directory is not empty: {run_dir}")
 
@@ -317,6 +356,8 @@ def initialize_run(
             "workspace": str(workspace),
             "assigned_physical_gpu": assigned_gpu,
             "container_visible_gpu": 0,
+            "assigned_physical_gpus": physical_gpus,
+            "container_visible_gpus": container_gpus,
             "timeout_seconds": timeout_seconds,
             "target": target,
             "rocm_porting": rocm_porting,
@@ -331,10 +372,13 @@ def initialize_run(
 
 
 def _agent_env(run_dir: Path, assigned_gpu: str) -> dict[str, str]:
+    assigned_gpu, _, container_gpus = gpu_assignment(assigned_gpu)
     env = {
         "RUN_DIR": str(run_dir),
         "RUN_ID": run_dir.name,
-        "ASSIGNED_GPU": str(assigned_gpu),
+        "ASSIGNED_GPU": assigned_gpu,
+        "ASSIGNED_GPU_COUNT": str(len(container_gpus)),
+        "CONTAINER_VISIBLE_GPUS": ",".join(str(gpu_id) for gpu_id in container_gpus),
         "PATH": f"{run_dir / 'bin'}{os.pathsep}{os.environ.get('PATH', '')}",
     }
     env.update(provider_env())
@@ -452,6 +496,7 @@ def _base_options(
         "permission_mode": "dontAsk",
         "max_turns": max_turns,
         "max_budget_usd": session_budget_usd(run_dir, max_budget_usd, resume),
+        "max_buffer_size": MAX_SDK_MESSAGE_BYTES,
         "model": model,
         "env": _agent_env(run_dir, assigned_gpu),
     }
@@ -822,7 +867,8 @@ async def recover_existing_run(args: argparse.Namespace) -> int:
 
 async def run(args: argparse.Namespace) -> int:
     ensure_runtime_path()
-    assigned_gpu = args.gpu or "0"
+    assigned_gpu = normalize_gpu_spec(args.gpu)
+    args.gpu = assigned_gpu
     run_id = args.run_id or _default_run_id(args.repo_url)
     run_dir = args.runs_root.resolve() / run_id
     initialize_run(
@@ -853,7 +899,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--target")
     parser.add_argument("--run-id")
     parser.add_argument("--runs-root", type=Path, default=config.runs_root())
-    parser.add_argument("--gpu", help="Physical AMD GPU index (defaults to 0 or saved value)")
+    parser.add_argument(
+        "--gpu",
+        type=normalize_gpu_spec,
+        help=(
+            "Comma-separated physical AMD GPU IDs "
+            "(defaults to 0 for new runs or the saved value for recovery)"
+        ),
+    )
     parser.add_argument("--timeout-seconds", type=int, default=14400)
     parser.add_argument("--model")
     parser.add_argument("--max-turns", type=int, default=config.max_turns())

@@ -3,11 +3,11 @@
 #
 #   scripts/run_one.sh <id|name> [options] [-- extra r2r options]
 #   scripts/run_one.sh --paper <url> --repo <url> [options] [-- extra r2r options]
-#   scripts/run_one.sh --recover <run-dir> [--gpu N] [--max-budget-usd USD] [--detach]
+#   scripts/run_one.sh --recover <run-dir> [--gpu N[,N...]] [--max-budget-usd USD] [--detach]
 #
 # Options:
 #   --target TEXT       result to reproduce (default: the agent chooses)
-#   --gpu N             physical AMD GPU index (default: 0)
+#   --gpu N[,N...]      comma-separated physical AMD GPU IDs (default: 0)
 #   --runs-root DIR     where run directories go (default: $R2R_RUNS_ROOT, .env, ~/r2r-runs)
 #   --run-id ID         run directory name (default: <id>-<name>-<UTC timestamp>)
 #   --timeout SECONDS   limit for the final execution (default: 14400)

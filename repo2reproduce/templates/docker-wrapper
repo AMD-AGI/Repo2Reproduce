@@ -5,6 +5,41 @@ set -euo pipefail
 : "${RUN_ID:?RUN_ID is required}"
 : "${ASSIGNED_GPU:?ASSIGNED_GPU is required}"
 
+if [[ ! "${ASSIGNED_GPU}" =~ ^[[:space:]]*[0-9]+[[:space:]]*(,[[:space:]]*[0-9]+[[:space:]]*)*$ ]]; then
+    echo "Invalid ASSIGNED_GPU; expected comma-separated non-negative integer IDs" >&2
+    exit 2
+fi
+IFS=',' read -r -a raw_gpu_ids <<<"${ASSIGNED_GPU}"
+declare -a physical_gpu_ids=()
+declare -a container_gpu_ids=()
+declare -A seen_gpu_ids=()
+for raw_gpu_id in "${raw_gpu_ids[@]}"; do
+    if [[ ! "${raw_gpu_id}" =~ ^[[:space:]]*([0-9]+)[[:space:]]*$ ]]; then
+        echo "Invalid ASSIGNED_GPU; expected comma-separated non-negative integer IDs" >&2
+        exit 2
+    fi
+    digits="${BASH_REMATCH[1]}"
+    physical_gpu_id="$((10#${digits}))"
+    if [[ -n "${seen_gpu_ids[${physical_gpu_id}]+present}" ]]; then
+        echo "Invalid ASSIGNED_GPU; duplicate GPU ID ${physical_gpu_id}" >&2
+        exit 2
+    fi
+    seen_gpu_ids["${physical_gpu_id}"]=1
+    physical_gpu_ids+=("${physical_gpu_id}")
+    container_gpu_ids+=("${#container_gpu_ids[@]}")
+done
+if [[ ${#physical_gpu_ids[@]} -eq 0 ]]; then
+    echo "Invalid ASSIGNED_GPU; at least one GPU ID is required" >&2
+    exit 2
+fi
+join_gpu_ids() {
+    local IFS=,
+    echo "$*"
+}
+assigned_physical_gpus="$(join_gpu_ids "${physical_gpu_ids[@]}")"
+container_visible_gpus="$(join_gpu_ids "${container_gpu_ids[@]}")"
+gpu_count="${#physical_gpu_ids[@]}"
+
 REAL_DOCKER=/usr/bin/docker
 LOG_DIR="${RUN_DIR}/logs"
 mkdir -p "${LOG_DIR}"
@@ -50,7 +85,7 @@ for arg in "$@"; do
             echo "Blocked Docker option; GPU and mounts are controlled by the benchmark: ${arg}" >&2
             exit 2
             ;;
-        *ROCR_VISIBLE_DEVICES*|*HIP_VISIBLE_DEVICES*)
+        *ROCR_VISIBLE_DEVICES*|*HIP_VISIBLE_DEVICES*|*CUDA_VISIBLE_DEVICES*|*R2R_GPU_COUNT*)
             echo "Blocked GPU visibility override: ${arg}" >&2
             exit 2
             ;;
@@ -77,8 +112,10 @@ if [[ "${subcommand}" == "run" ]]; then
         --group-add video \
         --security-opt seccomp=unconfined \
         --ipc=host \
-        -e "ROCR_VISIBLE_DEVICES=${ASSIGNED_GPU}" \
-        -e "HIP_VISIBLE_DEVICES=0" \
+        -e "ROCR_VISIBLE_DEVICES=${assigned_physical_gpus}" \
+        -e "HIP_VISIBLE_DEVICES=${container_visible_gpus}" \
+        -e "CUDA_VISIBLE_DEVICES=${container_visible_gpus}" \
+        -e "R2R_GPU_COUNT=${gpu_count}" \
         -e "RUN_DIR=/run" \
         -e "HF_HOME=/run/cache/huggingface" \
         -e "HF_DATASETS_CACHE=/run/cache/huggingface/datasets" \

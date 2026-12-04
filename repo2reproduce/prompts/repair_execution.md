@@ -14,6 +14,9 @@ Complete failed execution log: {{LOG_PATH}}
 Official repository: {{REPOSITORY}}
 Pinned repository base commit: {{REPOSITORY_COMMIT}}
 Previous repairs directory: {{REPAIRS_PATH}}
+Assigned physical AMD GPUs: {{ASSIGNED_PHYSICAL_GPUS}}
+Container-visible GPU IDs: {{CONTAINER_VISIBLE_GPUS}}
+GPU count: {{GPU_COUNT}}
 
 Frozen for this run:
 
@@ -26,6 +29,13 @@ Do not restart target selection or configuration audit. The repair surface is th
 Dockerfile, dependencies, launch script, generated execution configs, metric extraction,
 and, when necessary, minimal repository source code. All installation, Python execution,
 and smoke tests run through Docker.
+
+Preserve use of all assigned GPUs when the official repository supports distributed
+execution. Do not repair a distributed failure by silently switching to one GPU, changing
+the global batch size or another scientific setting, or inventing distributed support.
+Only per-GPU batch size or gradient accumulation may be adapted for memory, and their
+combination must preserve the frozen global batch size. If the official execution path
+cannot use the assigned GPU count, return a grounded blocked result.
 
 Write the smoke-test log below `artifacts/execution-repairs/repair-{{REPAIR_ATTEMPT}}/`.
 
