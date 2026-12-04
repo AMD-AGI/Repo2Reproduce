@@ -221,3 +221,11 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local benchmark data, analyses, and external repositories
+/LatestPaperBenchmark_Dataset.xlsx
+/r2r_stage_costs.csv
+/tests/
+/dataset/
+/cursor chats/
+/bfcl-v3/

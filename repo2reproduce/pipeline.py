@@ -6,9 +6,12 @@ import asyncio
 import copy
 import hashlib
 import json
+import os
 import shutil
+import stat
 import subprocess
 import tempfile
+import warnings
 from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
@@ -206,6 +209,13 @@ async def _run_structured_stage(
         else:
             try:
                 raw_output = result.structured_output
+                if isinstance(raw_output, dict):
+                    from .runner import _atomic_json
+
+                    raw_attempt_path = (
+                        run_dir / "stage_attempts" / f"{stage}-{attempt}-raw.json"
+                    )
+                    _atomic_json(raw_attempt_path, raw_output)
                 if normalizer is not None:
                     raw_output = normalizer(raw_output)
                 artifact = schema.model_validate(raw_output)
@@ -530,6 +540,35 @@ def _normalize_preparation_output(
     return output
 
 
+def _carry_forward_preparation_configuration(
+    output: Any,
+    previous_manifest: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Carry an omitted v3 ready-manifest configuration across one correction."""
+
+    if not isinstance(output, dict):
+        return None
+    manifest = output.get("manifest")
+    if not isinstance(manifest, dict):
+        return None
+
+    current_version = manifest.get("schema_version", 3)
+    current_ready = manifest.get("status") == "ready"
+    if (
+        previous_manifest is not None
+        and previous_manifest.get("schema_version", 3) == 3
+        and previous_manifest.get("status") == "ready"
+        and current_version == 3
+        and current_ready
+        and "scientific_configuration" not in manifest
+    ):
+        previous_configuration = previous_manifest.get("scientific_configuration")
+        if isinstance(previous_configuration, list) and previous_configuration:
+            manifest["scientific_configuration"] = copy.deepcopy(previous_configuration)
+
+    return copy.deepcopy(manifest)
+
+
 def _normalize_rocm_port_paths(rocm_port: dict[str, Any]) -> None:
     """Rebase run-root-relative spellings onto the porting record's own path roots.
 
@@ -689,18 +728,26 @@ async def prepare_environment(
     rocm_porting: bool = False,
     force_kernel_port: bool = False,
 ) -> tuple[EnvironmentManifest, ExecutionManifest]:
-    from .runner import ROCM_PORTING_SKILL, _atomic_json, _render_prompt
+    from .runner import ROCM_PORTING_SKILL, _atomic_json, _render_prompt, gpu_assignment
+
+    assigned_gpu, physical_gpus, container_gpus = gpu_assignment(assigned_gpu)
 
     environment_path = run_dir / "environment_manifest.json"
     manifest_path = run_dir / "execution_manifest.json"
+    previous_manifest: dict[str, Any] | None = None
 
     def _normalize(raw_output: Any) -> Any:
-        return _normalize_preparation_output(
+        nonlocal previous_manifest
+        normalized = _normalize_preparation_output(
             raw_output,
             run_dir=run_dir,
             target=target,
             audit=audit,
         )
+        previous_manifest = _carry_forward_preparation_configuration(
+            normalized, previous_manifest
+        )
+        return normalized
 
     def _validate(output: PreparationStageOutput) -> None:
         if output.environment.status != output.manifest.status:
@@ -752,6 +799,9 @@ async def prepare_environment(
             "REPOSITORY_COMMIT": audit.repository_commit,
             "WORKSPACE": str(run_dir / "workspace"),
             "TIMEOUT_SECONDS": str(timeout_seconds),
+            "ASSIGNED_PHYSICAL_GPUS": ",".join(str(gpu_id) for gpu_id in physical_gpus),
+            "CONTAINER_VISIBLE_GPUS": ",".join(str(gpu_id) for gpu_id in container_gpus),
+            "GPU_COUNT": str(len(physical_gpus)),
         },
     )
     if rocm_porting:
@@ -810,16 +860,147 @@ def _workspace_hashes(run_dir: Path) -> dict[str, str]:
     workspace = run_dir / "workspace"
     if not workspace.is_dir():
         return hashes
-    for path in workspace.rglob("*"):
-        if not path.is_file() or path.is_symlink() or ".git" in path.relative_to(workspace).parts:
+    for path in _workspace_entries(workspace):
+        relative = path.relative_to(run_dir).as_posix()
+        try:
+            file_stat = path.stat()
+        except OSError as exc:
+            _warn_unreadable_workspace_path("stat", relative, exc)
+            continue
+        if path.is_symlink() or not stat.S_ISREG(file_stat.st_mode):
             continue
         # Source, dependency, launch, and generated config files are expected to be small.
         # Avoid hashing downloaded model/data payloads merely to detect a repair no-op.
-        if path.stat().st_size > 16 * 1024 * 1024:
+        if file_stat.st_size > 16 * 1024 * 1024:
             continue
-        relative = path.relative_to(run_dir).as_posix()
-        hashes[relative] = sha256_file(path)
+        try:
+            hashes[relative] = sha256_file(path)
+        except OSError as exc:
+            _warn_unreadable_workspace_path("hash", relative, exc)
     return hashes
+
+
+_WORKSPACE_SNAPSHOT_EXCLUDED_PARTS = frozenset(
+    {".git", ".cache", "outputs", "checkpoints", "wandb"}
+)
+
+
+def _warn_unreadable_workspace_path(action: str, relative: str, exc: OSError) -> None:
+    warnings.warn(
+        f"workspace repair snapshot could not {action} {relative}: "
+        f"{type(exc).__name__}: {exc}",
+        RuntimeWarning,
+        stacklevel=2,
+    )
+
+
+def _workspace_entries(workspace: Path) -> list[Path]:
+    """Return repair-surface entries without failing on inaccessible directories."""
+
+    entries: list[Path] = []
+
+    def _walk_error(exc: OSError) -> None:
+        location = getattr(exc, "filename", None) or str(workspace)
+        try:
+            relative = Path(location).relative_to(workspace).as_posix()
+        except ValueError:
+            relative = str(location)
+        _warn_unreadable_workspace_path("traverse", relative, exc)
+
+    for root, directory_names, file_names in os.walk(
+        workspace, topdown=True, onerror=_walk_error, followlinks=False
+    ):
+        root_path = Path(root)
+        kept_directories: list[str] = []
+        for name in sorted(directory_names):
+            path = root_path / name
+            if name in _WORKSPACE_SNAPSHOT_EXCLUDED_PARTS or path.is_symlink():
+                continue
+            kept_directories.append(name)
+            entries.append(path)
+        directory_names[:] = kept_directories
+        entries.extend(root_path / name for name in sorted(file_names))
+    return entries
+
+
+def _snapshot_workspace(run_dir: Path) -> dict[str, tuple[bytes | None, int]]:
+    """Capture mutable repair-surface files so a rejected repair can be rolled back."""
+
+    snapshot: dict[str, tuple[bytes | None, int]] = {}
+    workspace = run_dir / "workspace"
+    if not workspace.is_dir():
+        return snapshot
+    for path in _workspace_entries(workspace):
+        relative = path.relative_to(run_dir).as_posix()
+        try:
+            file_stat = path.stat()
+        except OSError as exc:
+            # Preserve the fact that this path existed so rollback never treats it as
+            # a file introduced by a rejected repair.
+            snapshot[relative] = (None, 0)
+            _warn_unreadable_workspace_path("stat", relative, exc)
+            continue
+        if path.is_symlink() or not stat.S_ISREG(file_stat.st_mode):
+            continue
+        contents: bytes | None = None
+        if file_stat.st_size <= 16 * 1024 * 1024:
+            try:
+                contents = path.read_bytes()
+            except OSError as exc:
+                _warn_unreadable_workspace_path("read", relative, exc)
+        snapshot[relative] = (contents, file_stat.st_mode)
+    return snapshot
+
+
+def _restore_workspace_snapshot(
+    run_dir: Path, snapshot: dict[str, tuple[bytes | None, int]]
+) -> None:
+    """Restore small source/config files and remove files created by a rejected repair."""
+
+    workspace = run_dir / "workspace"
+    if not workspace.is_dir():
+        return
+    recorded = set(snapshot)
+    for path in reversed(_workspace_entries(workspace)):
+        relative_run = path.relative_to(run_dir).as_posix()
+        if path.is_symlink():
+            continue
+        try:
+            path_stat = path.stat()
+        except OSError as exc:
+            _warn_unreadable_workspace_path("stat", relative_run, exc)
+            continue
+        if stat.S_ISREG(path_stat.st_mode):
+            if relative_run not in recorded:
+                try:
+                    path.unlink()
+                except OSError as exc:
+                    _warn_unreadable_workspace_path("remove", relative_run, exc)
+        elif stat.S_ISDIR(path_stat.st_mode):
+            try:
+                path.rmdir()
+            except OSError:
+                pass
+    for relative, (contents, mode) in snapshot.items():
+        path = run_dir / relative
+        if contents is None:
+            try:
+                path_stat = path.stat()
+            except FileNotFoundError as exc:
+                raise RuntimeError(
+                    f"cannot restore large workspace file removed by rejected repair: {relative}"
+                ) from exc
+            except OSError as exc:
+                _warn_unreadable_workspace_path("verify", relative, exc)
+                continue
+            if not stat.S_ISREG(path_stat.st_mode):
+                raise RuntimeError(
+                    f"cannot restore large workspace file removed by rejected repair: {relative}"
+                )
+            continue
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(contents)
+        path.chmod(mode)
 
 
 def _git_output(repository: Path, *arguments: str) -> str:
@@ -1010,13 +1191,16 @@ async def repair_execution(
         ROCM_PORTING_SKILL,
         _atomic_json,
         _render_prompt,
+        gpu_assignment,
         porting_policy_prompt,
     )
 
+    assigned_gpu, physical_gpus, container_gpus = gpu_assignment(assigned_gpu)
     target_sha256 = sha256_file(run_dir / "target.json")
     audit_sha256 = sha256_file(run_dir / "configuration_audit.json")
     target_bytes = (run_dir / "target.json").read_bytes()
     audit_bytes = (run_dir / "configuration_audit.json").read_bytes()
+    workspace_snapshot = _snapshot_workspace(run_dir)
     before_workspace = _workspace_hashes(run_dir)
     before_patch_path, before_patch_sha, _ = _capture_repository_patch(run_dir, audit, 0)
     (run_dir / before_patch_path).unlink()
@@ -1040,6 +1224,9 @@ async def repair_execution(
             "REPOSITORY_COMMIT": audit.repository_commit,
             "REPAIRS_PATH": str(run_dir / "execution_repairs"),
             "SKILL": EXECUTION_REPAIR_SKILL,
+            "ASSIGNED_PHYSICAL_GPUS": ",".join(str(gpu_id) for gpu_id in physical_gpus),
+            "CONTAINER_VISIBLE_GPUS": ",".join(str(gpu_id) for gpu_id in container_gpus),
+            "GPU_COUNT": str(len(physical_gpus)),
         },
     )
     skills = [EXECUTION_REPAIR_SKILL]
@@ -1180,6 +1367,7 @@ async def repair_execution(
     except Exception:
         (run_dir / "target.json").write_bytes(target_bytes)
         (run_dir / "configuration_audit.json").write_bytes(audit_bytes)
+        _restore_workspace_snapshot(run_dir, workspace_snapshot)
         raise
     repair_path = run_dir / "execution_repairs" / f"repair-{attempt}.json"
     _atomic_json(repair_path, output.repair.model_dump(mode="json"))
@@ -1208,6 +1396,7 @@ async def run_staged_pipeline(run_dir: Path, args: Any, *, recovering: bool = Fa
         _preserve_previous_result,
         _update_metadata,
         finalize_session,
+        gpu_assignment,
     )
 
     input_data = _read_json(run_dir / "input.json")
@@ -1216,13 +1405,24 @@ async def run_staged_pipeline(run_dir: Path, args: Any, *, recovering: bool = Fa
     requested_target = input_data.get("target")
     timeout_seconds = int(input_data["timeout_seconds"])
     metadata = _read_json(run_dir / "metadata.json")
-    assigned_gpu = args.gpu or str(metadata.get("assigned_physical_gpu", "0"))
+    selected_gpu = args.gpu
+    if selected_gpu is None:
+        selected_gpu = metadata.get("assigned_physical_gpu")
+    if selected_gpu is None:
+        selected_gpu = ",".join(
+            str(gpu_id) for gpu_id in metadata.get("assigned_physical_gpus", [0])
+        )
+    assigned_gpu, physical_gpus, container_gpus = gpu_assignment(selected_gpu)
+    args.gpu = assigned_gpu
     model = args.model or str(metadata.get("model") or reasoning_model())
     skip_evidence_validation = bool(getattr(args, "skip_evidence_validation", False))
     _update_metadata(
         run_dir,
         model=model,
         assigned_physical_gpu=assigned_gpu,
+        container_visible_gpu=0,
+        assigned_physical_gpus=physical_gpus,
+        container_visible_gpus=container_gpus,
         skip_evidence_validation=skip_evidence_validation,
     )
 
@@ -1312,7 +1512,18 @@ async def run_staged_pipeline(run_dir: Path, args: Any, *, recovering: bool = Fa
                 _preserve_previous_result(run_dir)
             max_repairs = int(getattr(args, "max_execution_repairs", 2))
             previous_repairs = list((run_dir / "execution_repairs").glob("repair-*.json"))
-            repair_count = len(previous_repairs)
+            repair_numbers = [
+                int(path.stem.removeprefix("repair-"))
+                for path in previous_repairs
+                if path.stem.removeprefix("repair-").isdigit()
+            ]
+            repair_numbers.extend(
+                int(name.removeprefix("execution_repair_"))
+                for name in _read_json(run_dir / "metadata.json").get("stages", {})
+                if name.startswith("execution_repair_")
+                and name.removeprefix("execution_repair_").isdigit()
+            )
+            repair_count = max(repair_numbers, default=0)
             execution_attempt = int(
                 _read_json(run_dir / "metadata.json")
                 .get("stages", {})
@@ -1336,9 +1547,7 @@ async def run_staged_pipeline(run_dir: Path, args: Any, *, recovering: bool = Fa
                     manifest,
                     assigned_gpu=assigned_gpu,
                 )
-                execution_result.manifest_sha256 = sha256_file(
-                    run_dir / "execution_manifest.json"
-                )
+                execution_result.manifest_sha256 = sha256_file(run_dir / "execution_manifest.json")
                 _atomic_json(
                     result_path,
                     execution_result.model_dump(mode="json"),
@@ -1368,32 +1577,43 @@ async def run_staged_pipeline(run_dir: Path, args: Any, *, recovering: bool = Fa
                     manifest,
                     execution_attempt,
                 )
-                repair_count += 1
-                try:
-                    environment, manifest, _ = await repair_execution(
-                        run_dir,
-                        target=target,
-                        audit=audit,
-                        environment=environment,
-                        manifest=manifest,
-                        failed_result=execution_result,
-                        attempt=repair_count,
-                        max_repairs=max_repairs,
-                        failure_fingerprint=fingerprint,
-                        assigned_gpu=assigned_gpu,
-                        model=model,
-                        max_turns=args.max_turns,
-                        max_budget_usd=args.max_budget_usd,
-                        rocm_porting=bool(input_data.get("rocm_porting")),
-                        force_kernel_port=bool(input_data.get("force_kernel_port")),
-                    )
-                except (RuntimeError, StageValidationError, ValidationError, ValueError) as exc:
-                    _update_stage(
-                        run_dir,
-                        f"execution_repair_{repair_count}",
-                        "failed",
-                        error=str(exc),
-                    )
+                repair_succeeded = False
+                while repair_count < max_repairs:
+                    repair_count += 1
+                    try:
+                        environment, manifest, _ = await repair_execution(
+                            run_dir,
+                            target=target,
+                            audit=audit,
+                            environment=environment,
+                            manifest=manifest,
+                            failed_result=execution_result,
+                            attempt=repair_count,
+                            max_repairs=max_repairs,
+                            failure_fingerprint=fingerprint,
+                            assigned_gpu=assigned_gpu,
+                            model=model,
+                            max_turns=args.max_turns,
+                            max_budget_usd=args.max_budget_usd,
+                            rocm_porting=bool(input_data.get("rocm_porting")),
+                            force_kernel_port=bool(input_data.get("force_kernel_port")),
+                        )
+                    except (
+                        RuntimeError,
+                        StageValidationError,
+                        ValidationError,
+                        ValueError,
+                    ) as exc:
+                        _update_stage(
+                            run_dir,
+                            f"execution_repair_{repair_count}",
+                            "failed",
+                            error=str(exc),
+                        )
+                        continue
+                    repair_succeeded = True
+                    break
+                if not repair_succeeded:
                     break
 
         report_path = run_dir / "final_report.md"

@@ -98,15 +98,16 @@ def parse_with_opendataloader(pdf_path: Path, out_dir: Path) -> dict[str, Any]:
     _ensure_java_on_path()
 
     threads = os.environ.get("R2R_ODL_THREADS")  # optional parallelism
+    text_only = os.environ.get("R2R_ODL_TEXT_ONLY") == "1"
     opendataloader_pdf.convert(
         input_path=[str(pdf_path)],
         output_dir=str(out_dir),
-        format="json,markdown,html",
-        table_method="cluster",  # border + clustering (handles merged cells)
+        format="json,markdown" if text_only else "json,markdown,html",
+        table_method="default" if text_only else "cluster",
         reading_order="xycut",  # correct reading order
         markdown_page_separator=PAGE_SEPARATOR,
-        image_output="external",  # save figures to disk, reference them
-        image_dir=str(out_dir / "images"),
+        image_output="off" if text_only else "external",
+        **({} if text_only else {"image_dir": str(out_dir / "images")}),
         quiet=True,
         **({"threads": threads} if threads else {}),
     )

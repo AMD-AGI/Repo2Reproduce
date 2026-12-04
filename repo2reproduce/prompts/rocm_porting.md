@@ -37,6 +37,12 @@ Workspace contract:
 
 Record the porting work in the manifest's `rocm_port` object:
 
+- Dependency-only ROCm replacements are environment setup, not source-code ports. If the
+  selected repository path contains no CUDA-specific code, set
+  `uses_cuda_specific_code=false`, leave `attempts`, `patches`, and `ported_kernels` empty,
+  and describe ROCm builds of third-party dependencies and compatibility shims only in the
+  environment notes. In particular, do not mark `existing_rocm_port` as `succeeded` merely
+  because PyTorch, vLLM, FlashAttention, or another dependency has an official ROCm build.
 - `uses_cuda_specific_code`: whether the official code path of the selected experiment
   depends on CUDA-specific code.
 - `summary`: what was ported or substituted, and why the result still reflects the paper.

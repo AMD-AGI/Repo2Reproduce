@@ -31,6 +31,10 @@ _KERNEL_DEFINITION = {
 }
 _ASSIGNMENT = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
 _VARIABLE_REFERENCE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
+_BACKGROUND_PID_CAPTURE = re.compile(
+    r"\b([A-Za-z_][A-Za-z0-9_]*)(?:\+)?=.*\$\!"
+)
+_WAIT_COMMAND = re.compile(r"(?:^|[;\s])wait(?:[;\s]|$)")
 
 
 class ManifestExecutionError(RuntimeError):
@@ -245,6 +249,45 @@ def _shell_path_variables(lines: list[str]) -> dict[str, str]:
     return variables
 
 
+def _validate_background_processes(lines: list[str]) -> None:
+    """Require every shell background worker to be captured and subsequently joined."""
+
+    background_indexes = [
+        index
+        for index, line in enumerate(lines)
+        if not line.startswith("#") and line.endswith("&") and not line.endswith("&&")
+    ]
+    for index in background_indexes:
+        following_index = index + 1
+        while following_index < len(lines) and lines[following_index].startswith("#"):
+            following_index += 1
+        if following_index >= len(lines):
+            raise ManifestExecutionError(
+                "launch script background process must capture $! immediately"
+            )
+        capture = _BACKGROUND_PID_CAPTURE.search(lines[following_index])
+        if capture is None:
+            raise ManifestExecutionError(
+                "launch script background process must capture $! immediately"
+            )
+        pid_variable = capture.group(1)
+        variable_use_index = next(
+            (
+                later_index
+                for later_index in range(following_index + 1, len(lines))
+                if pid_variable in lines[later_index]
+            ),
+            None,
+        )
+        if variable_use_index is None or not any(
+            _WAIT_COMMAND.search(lines[later_index])
+            for later_index in range(variable_use_index, len(lines))
+        ):
+            raise ManifestExecutionError(
+                "launch script must wait for every captured background process"
+            )
+
+
 def validate_manifest_files(run_dir: Path, manifest: ExecutionManifest) -> tuple[Path, Path]:
     """Validate all host-side files before starting Docker."""
 
@@ -308,8 +351,7 @@ def validate_manifest_files(run_dir: Path, manifest: ExecutionManifest) -> tuple
         raise ManifestExecutionError("launch script must persist output below /run/artifacts")
     if any(line == "nohup" or line.startswith("nohup ") for line in lines):
         raise ManifestExecutionError("launch script cannot use nohup")
-    if any(line.endswith("&") and not line.endswith("&&") for line in lines):
-        raise ManifestExecutionError("launch script cannot start background processes")
+    _validate_background_processes(lines)
 
     wrapper = run_dir / "bin" / "docker"
     if wrapper.is_symlink() or not wrapper.is_file() or not os.access(wrapper, os.X_OK):
@@ -397,10 +439,11 @@ def execute_manifest(
     command = [
         str(wrapper),
         "run",
+        "--entrypoint",
+        "bash",
         "-w",
         manifest.container_repository,
         manifest.image_tag,
-        "bash",
         container_script,
     ]
     run_id = run_dir.name
